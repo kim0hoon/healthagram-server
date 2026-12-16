@@ -1,0 +1,45 @@
+{
+  "name": "healthagram-auth",
+  "main": "src/worker.js",
+  "workers_dev": true,
+  "preview_urls": false,
+  "compatibility_date": "2026-12-11",
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "redact_query_string": false,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1,
+      "persist": true,
+      "invocation_logs": true
+    },
+    "traces": {
+      "enabled": false,
+      "persist": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_id": "612b7dbe-b603-4bbe-8a9b-c658dc49d3fb"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "HEALTHAGRAM_MEDIA",
+      "bucket_name": "healthagram-media"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "id": "dd2458fc60124238817e7b02af916ad7",
+      "binding": "OAUTH_STATE"
+    }
+  ],
+  "vars": {
+    "OPENAI_MODEL": "gpt-6.2-sol",
+    "R2_PUBLIC_BASE_URL": "https://pub-3bd233533b154530a32e5ad69df81fa4.r2.dev"
+  }
+}
