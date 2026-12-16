@@ -1,13 +1,13 @@
 {
   "name": "healthagram-auth",
-  "main": "src/worker.js",
+  "main": "src/index.js",
   "workers_dev": true,
   "preview_urls": false,
   "compatibility_date": "2026-12-11",
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1,
-    "redact_query_string": false,
+    "redact_query_string": true,
     "logs": {
       "enabled": true,
       "head_sampling_rate": 1,
