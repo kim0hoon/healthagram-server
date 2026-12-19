@@ -12,7 +12,11 @@ import {
   graphApiRequest,
 } from "../meta/client.js";
 import { saveInstagramAccount } from "../db/instagram-accounts.js";
-import { createSession } from "../db/sessions.js";
+import {
+  authenticateSession,
+  createSession,
+  revokeSession,
+} from "../db/sessions.js";
 import {
   createCodeChallenge,
   isValidCodeChallenge,
@@ -368,6 +372,114 @@ export async function handleAuthRoutes({
         "Referrer-Policy": "no-referrer",
       },
     });
+  }
+
+  // 현재 로그인한 사용자의 세션 및 Instagram 계정 정보 조회
+  if (
+    pathname === "/auth/session/me" &&
+    method === "GET"
+  ) {
+    if (!env.DB) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "D1 binding is missing.",
+        },
+        500
+      );
+    }
+
+    const session = await authenticateSession(
+      request,
+      env
+    );
+
+    if (!session) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Unauthorized.",
+        },
+        401
+      );
+    }
+
+    return jsonResponse(
+      {
+        success: true,
+        user: {
+          userId: session.userId,
+          instagramUserId: session.instagramUserId,
+          username: session.username,
+        },
+      },
+      200
+    );
+  }
+
+  // 현재 기기의 Healthagram 세션 폐기 (로그아웃)
+  if (
+    pathname === "/auth/session/revoke" &&
+    method === "POST"
+  ) {
+    if (!env.DB) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "D1 binding is missing.",
+        },
+        500
+      );
+    }
+
+    const authorization =
+      request.headers.get("Authorization");
+
+    if (!authorization?.startsWith("Bearer ")) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Unauthorized.",
+        },
+        401
+      );
+    }
+
+    const sessionToken =
+      authorization.slice(7).trim();
+
+    if (!/^[a-f0-9]{64}$/.test(sessionToken)) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid session token.",
+        },
+        401
+      );
+    }
+
+    const revoked = await revokeSession(
+      env,
+      sessionToken
+    );
+
+    if (!revoked) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid or already revoked session.",
+        },
+        401
+      );
+    }
+
+    return jsonResponse(
+      {
+        success: true,
+        message: "Session revoked.",
+      },
+      200
+    );
   }
 
   // 일회용 OAuth 인증 코드를 Healthagram Session Token으로 교환

@@ -1,0 +1,18 @@
+# Local development only. Copy this file to .dev.vars.
+# Never put real production secrets in this file or commit .dev.vars.
+
+# Required when testing API-key protected legacy endpoints locally.
+HEALTHAGRAM_API_KEY="REPLACE_WITH_A_RANDOM_LOCAL_ONLY_VALUE"
+
+# Required for local OAuth code exchange tests; local OAuth callback needs
+# a separate development redirect URL before this can be exercised end-to-end.
+META_APP_SECRET="REPLACE_WITH_META_APP_SECRET_IF_NEEDED"
+
+# Must be a Base64-encoded 32-byte key. Generate a NEW local-only key.
+META_TOKEN_ENCRYPTION_KEY="REPLACE_WITH_LOCAL_BASE64_32_BYTE_KEY"
+
+# Optional: only needed when testing AI review requests locally.
+OPENAI_API_KEY="REPLACE_WITH_OPENAI_API_KEY_IF_NEEDED"
+
+# Optional legacy global-token routes. Do not copy the production token here.
+# META_ACCESS_TOKEN=""

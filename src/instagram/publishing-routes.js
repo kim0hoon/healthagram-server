@@ -1,309 +1,360 @@
+
 import {
-  IG_USER_ID,
   MAX_CAPTION_LENGTH,
   MAX_IMAGE_SIZE,
   UPLOAD_PREFIX,
 } from "../config.js";
+
+import { getInstagramAccessToken } from "../db/instagram-accounts.js";
 import { jsonResponse } from "../lib/http.js";
 import { getPublicImageUrl } from "../lib/media.js";
 import { hasPublishingBindings } from "../lib/bindings.js";
-import {
-  getPublishJob,
-  savePublishJob,
-} from "../storage/publish-jobs.js";
 import { graphApiRequest } from "../meta/client.js";
 
-// Instagram publishing and publish-job status/commit routes.
+const POLLING_INTERVAL_MS = 1_000;
+const POLLING_TIMEOUT_MS = 60_000;
+
+function unauthorizedResponse() {
+  return jsonResponse(
+    {
+      success: false,
+      message: "Unauthorized.",
+    },
+    401
+  );
+}
+
+function delay(milliseconds) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, milliseconds);
+  });
+}
+
+async function getSessionInstagramToken(env, session) {
+  if (!session?.instagramUserId) {
+    return null;
+  }
+
+  return getInstagramAccessToken(
+    env,
+    session.instagramUserId
+  );
+}
+
+function mapMetaStatus(statusCode) {
+  switch (statusCode?.trim()?.toUpperCase()) {
+    case "IN_PROGRESS":
+      return "PROCESSING";
+
+    case "FINISHED":
+      return "FINISHED";
+
+    case "ERROR":
+    case "EXPIRED":
+      return "FAILED";
+
+    default:
+      return "UNKNOWN";
+  }
+}
+
+/**
+ * Meta media container가 게시 가능한 상태가 될 때까지 대기한다.
+ *
+ * FINISHED: 게시 가능
+ * ERROR / EXPIRED: 처리 실패
+ * UNKNOWN: 알 수 없는 상태
+ * Timeout: 제한 시간 초과
+ */
+async function awaitMediaContainerReady(
+  creationId,
+  accessToken
+) {
+  const deadline = Date.now() + POLLING_TIMEOUT_MS;
+
+  while (Date.now() < deadline) {
+    const result = await graphApiRequest(
+      `${creationId}?fields=status_code,status`,
+      {},
+      accessToken
+    );
+
+    const status = mapMetaStatus(result.status_code);
+
+    if (status === "FINISHED") {
+      return;
+    }
+
+    if (status === "FAILED") {
+      throw new Error(
+        `Instagram media container failed: ${result.status_code}`
+      );
+    }
+
+    if (status === "UNKNOWN") {
+      throw new Error(
+        `Unknown Instagram media container status: ${result.status_code}`
+      );
+    }
+
+    await delay(POLLING_INTERVAL_MS);
+  }
+
+  throw new Error(
+    "Instagram media container processing timed out."
+  );
+}
+
+/**
+ * Instagram media container를 실제 게시한다.
+ *
+ * 이 요청이 실패하면 게시 결과가 불확실할 수 있으므로
+ * 자동으로 다시 호출하지 않는다.
+ */
+async function publishInstagramMedia(
+  instagramUserId,
+  creationId,
+  accessToken
+) {
+  const formData = new URLSearchParams();
+
+  formData.set("creation_id", creationId);
+
+  return graphApiRequest(
+    `${instagramUserId}/media_publish`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: formData.toString(),
+    },
+    accessToken
+  );
+}
+
 export async function handlePublishingRoutes({
   request,
   env,
-  url,
   pathname,
   method,
+  session,
 }) {
-  // 실제 앱용 Instagram 미디어 컨테이너 생성
-  if (pathname === "/api/publish" && method === "POST") {
-    if (!hasPublishingBindings(env)) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Publishing bindings are missing.",
-        },
-        500
-      );
-    }
+  if (pathname !== "/api/publish" || method !== "POST") {
+    return null;
+  }
 
-    let body = {};
+  // 1. 인증 및 세션 확인
+  if (!session?.userId || !session?.instagramUserId) {
+    return unauthorizedResponse();
+  }
 
-    try {
-      body = await request.json();
-    } catch {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid JSON body.",
-        },
-        400
-      );
-    }
-
-    const objectKey = body.objectKey;
-    const caption =
-      typeof body.caption === "string"
-        ? body.caption.slice(0, MAX_CAPTION_LENGTH)
-        : "";
-
-    if (
-      typeof objectKey !== "string" ||
-      !objectKey.startsWith(UPLOAD_PREFIX) ||
-      objectKey.includes("..") ||
-      !objectKey.endsWith(".jpg")
-    ) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Invalid objectKey.",
-        },
-        400
-      );
-    }
-
-    const object = await env.HEALTHAGRAM_MEDIA.head(
-      objectKey
-    );
-
-    if (!object) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Uploaded image not found.",
-        },
-        404
-      );
-    }
-
-    if (
-      object.httpMetadata?.contentType !== "image/jpeg" ||
-      object.size > MAX_IMAGE_SIZE
-    ) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Uploaded image is invalid.",
-        },
-        415
-      );
-    }
-
-    const imageUrl = getPublicImageUrl(
-      env,
-      objectKey
-    );
-
-    const formData = new URLSearchParams();
-    formData.set("image_url", imageUrl);
-    formData.set("caption", caption);
-
-    const result = await graphApiRequest(
-      `${IG_USER_ID}/media`,
+  if (!hasPublishingBindings(env)) {
+    return jsonResponse(
       {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: formData.toString(),
+        success: false,
+        message: "Publishing bindings are missing.",
       },
-      env.META_ACCESS_TOKEN
+      500
     );
+  }
 
-    const jobId = crypto.randomUUID();
+  // 2. 요청 데이터 파싱
+  let body;
 
-    const job = {
-      jobId,
-      objectKey,
-      creationId: result.id,
-      status: "PROCESSING",
-      createdAt: new Date().toISOString(),
-      mediaId: null,
-    };
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Invalid JSON body.",
+      },
+      400
+    );
+  }
 
-    await savePublishJob(env, jobId, job);
+  const objectKey = body?.objectKey;
+
+  const caption =
+    typeof body?.caption === "string"
+      ? body.caption
+      : "";
+
+  if (
+    typeof objectKey !== "string" ||
+    !objectKey.startsWith(UPLOAD_PREFIX) ||
+    objectKey.includes("..") ||
+    !objectKey.endsWith(".jpg")
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Invalid objectKey.",
+      },
+      400
+    );
+  }
+
+  if (
+    !caption.trim() ||
+    caption.length > MAX_CAPTION_LENGTH
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Invalid caption.",
+      },
+      400
+    );
+  }
+
+  // 3. R2 이미지 확인
+  const object = await env.HEALTHAGRAM_MEDIA.head(objectKey);
+
+  if (!object) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Uploaded image not found.",
+      },
+      404
+    );
+  }
+
+  // 업로드한 사용자와 Instagram 계정 소유권 확인
+  if (
+    object.customMetadata?.ownerUserId !== session.userId ||
+    object.customMetadata?.instagramUserId !==
+      session.instagramUserId
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Uploaded image not found.",
+      },
+      404
+    );
+  }
+
+  if (
+    object.httpMetadata?.contentType !== "image/jpeg" ||
+    object.size > MAX_IMAGE_SIZE
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Uploaded image is invalid.",
+      },
+      415
+    );
+  }
+
+  // 4. 세션에 연결된 Instagram Access Token 조회
+  const accessToken = await getSessionInstagramToken(
+    env,
+    session
+  );
+
+  if (!accessToken) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Instagram account is not connected.",
+      },
+      409
+    );
+  }
+
+  // 5. R2 이미지 URL 생성
+  const imageUrl = getPublicImageUrl(env, objectKey);
+
+  // 6. Meta media container 생성
+  const formData = new URLSearchParams();
+
+  formData.set("image_url", imageUrl);
+  formData.set("caption", caption);
+
+  const containerResult = await graphApiRequest(
+    `${session.instagramUserId}/media`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: formData.toString(),
+    },
+    accessToken
+  );
+
+  const creationId = containerResult.id;
+
+  if (
+    typeof creationId !== "string" ||
+    !creationId
+  ) {
+    return jsonResponse(
+      {
+        success: false,
+        message: "Invalid Instagram media container response.",
+      },
+      502
+    );
+  }
+
+  // 7. 컨테이너 처리 완료 대기
+  try {
+    await awaitMediaContainerReady(
+      creationId,
+      accessToken
+    );
+  } catch (error) {
+    console.error("MEDIA_CONTAINER_ERROR", error);
 
     return jsonResponse(
       {
-        success: true,
-        message: "Instagram media container created.",
-        jobId,
-        creationId: result.id,
-        status: job.status,
+        success: false,
+        message: "Instagram media container is not ready.",
+        error: error.message ?? String(error),
       },
-      201
+      502
     );
   }
 
-  // 실제 앱용 게시 작업 상태 확인
-  const publishStatusMatch = pathname.match(
-    /^\/api\/publish\/([0-9a-f-]{36})$/
-  );
-
-  if (
-    publishStatusMatch &&
-    method === "GET"
-  ) {
-    const jobId = publishStatusMatch[1];
-    const job = await getPublishJob(env, jobId);
-
-    if (!job) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Publish job not found or expired.",
-        },
-        404
-      );
-    }
-
-    if (
-      job.status === "PUBLISHED" ||
-      job.status === "FAILED"
-    ) {
-      return jsonResponse({
-        success: true,
-        jobId,
-        status: job.status,
-        mediaId: job.mediaId,
-      });
-    }
-
-    const result = await graphApiRequest(
-      `${job.creationId}?fields=status_code,status`,
-      {},
-      env.META_ACCESS_TOKEN
+  // 8. 실제 Instagram 게시
+  try {
+    const publishResult = await publishInstagramMedia(
+      session.instagramUserId,
+      creationId,
+      accessToken
     );
 
-    job.status = result.status_code ?? "UNKNOWN";
-    job.metaStatus = result.status ?? null;
-    job.updatedAt = new Date().toISOString();
-
-    await savePublishJob(env, jobId, job);
+    if (
+      typeof publishResult.id !== "string" ||
+      !publishResult.id
+    ) {
+      throw new Error(
+        "Instagram publish response does not contain media ID."
+      );
+    }
 
     return jsonResponse({
       success: true,
-      jobId,
-      creationId: job.creationId,
-      status: job.status,
-      metaStatus: job.metaStatus,
+      message: "Instagram post published.",
+      mediaId: publishResult.id,
     });
-  }
+  } catch (error) {
+    // 실제 게시 성공 여부를 확정할 수 없는 경우
+    // 자동 재시도하지 않는다.
+    console.error("PUBLISH_RESULT_UNCERTAIN", error);
 
-  // 실제 앱용 Instagram 게시 확정
-  const publishCommitMatch = pathname.match(
-    /^\/api\/publish\/([0-9a-f-]{36})\/commit$/
-  );
-
-  if (
-    publishCommitMatch &&
-    method === "POST"
-  ) {
-    const jobId = publishCommitMatch[1];
-    const job = await getPublishJob(env, jobId);
-
-    if (!job) {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Publish job not found or expired.",
-        },
-        404
-      );
-    }
-
-    if (job.status === "PUBLISHED") {
-      return jsonResponse({
-        success: true,
-        message: "This job has already been published.",
-        jobId,
-        mediaId: job.mediaId,
-      });
-    }
-
-    if (job.status === "PUBLISHING") {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Publishing is already in progress.",
-        },
-        409
-      );
-    }
-
-    const statusResult = await graphApiRequest(
-      `${job.creationId}?fields=status_code,status`,
-      {},
-      env.META_ACCESS_TOKEN
+    return jsonResponse(
+      {
+        success: false,
+        message:
+          "Publishing result is uncertain. Do not retry automatically.",
+      },
+      502
     );
-
-    if (statusResult.status_code !== "FINISHED") {
-      return jsonResponse(
-        {
-          success: false,
-          message: "Media container is not ready to publish.",
-          status: statusResult.status_code,
-          metaStatus: statusResult.status,
-        },
-        409
-      );
-    }
-
-    // 게시 요청 전에 상태 저장
-    job.status = "PUBLISHING";
-    job.updatedAt = new Date().toISOString();
-
-    await savePublishJob(env, jobId, job);
-
-    try {
-      const formData = new URLSearchParams();
-      formData.set("creation_id", job.creationId);
-
-      const result = await graphApiRequest(
-        `${IG_USER_ID}/media_publish`,
-        {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded",
-          },
-          body: formData.toString(),
-        },
-        env.META_ACCESS_TOKEN
-      );
-
-      job.status = "PUBLISHED";
-      job.mediaId = result.id;
-      job.publishedAt = new Date().toISOString();
-
-      await savePublishJob(env, jobId, job);
-
-      return jsonResponse({
-        success: true,
-        message: "Instagram post published.",
-        jobId,
-        mediaId: result.id,
-      });
-    } catch (error) {
-      // 네트워크 오류 시 게시 여부가 불명확할 수 있으므로
-      // 자동 재시도하지 않고 PUBLISHING 상태를 유지한다.
-      console.error("PUBLISH_COMMIT_ERROR", error);
-
-      return jsonResponse(
-        {
-          success: false,
-          message: "Publishing result is uncertain. Do not retry automatically.",
-          jobId,
-        },
-        502
-      );
-    }
   }
-
-  return null;
 }

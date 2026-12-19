@@ -3,7 +3,7 @@ import {
   META_CLIENT_ID,
   META_REDIRECT_URI,
 } from "../config.js";
-
+import { jsonResponse } from "../lib/http.js";
 // Meta Graph API client and OAuth token operations.
 export async function graphApiRequest(path, options = {}, token) {
   const response = await fetch(

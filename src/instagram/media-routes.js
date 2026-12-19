@@ -7,15 +7,25 @@ import { getPublicImageUrl } from "../lib/media.js";
 import { isJpeg } from "../lib/validation.js";
 
 // Image upload route backed by the HEALTHAGRAM_MEDIA R2 binding.
+// Every uploaded object is tagged with its Healthagram owner.
 export async function handleMediaRoutes({
   request,
   env,
-  url,
   pathname,
   method,
+  session,
 }) {
-  // 실제 앱용 이미지 업로드
   if (pathname === "/api/media" && method === "POST") {
+    if (!session?.userId || !session?.instagramUserId) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Unauthorized.",
+        },
+        401
+      );
+    }
+
     if (!env.HEALTHAGRAM_MEDIA) {
       return jsonResponse(
         {
@@ -99,6 +109,7 @@ export async function handleMediaRoutes({
 
     const mediaId = crypto.randomUUID();
     const key = `${UPLOAD_PREFIX}${mediaId}.jpg`;
+    const uploadedAt = new Date().toISOString();
 
     await env.HEALTHAGRAM_MEDIA.put(key, bytes, {
       httpMetadata: {
@@ -107,7 +118,9 @@ export async function handleMediaRoutes({
       },
       customMetadata: {
         mediaId,
-        uploadedAt: new Date().toISOString(),
+        uploadedAt,
+        ownerUserId: session.userId,
+        instagramUserId: session.instagramUserId,
       },
     });
 

@@ -1,0 +1,8 @@
+// Add these fields to the EXISTING d1_databases[0] object in wrangler.jsonc.
+// Keep the current binding and database_id unchanged.
+{
+  "binding": "DB",
+  "database_name": "healthagram-db",
+  "database_id": "KEEP_THE_EXISTING_DATABASE_ID",
+  "migrations_dir": "migrations"
+}

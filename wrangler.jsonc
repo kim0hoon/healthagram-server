@@ -23,7 +23,9 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_id": "612b7dbe-b603-4bbe-8a9b-c658dc49d3fb"
+      "database_name": "healthagram-db",
+      "database_id": "612b7dbe-b603-4bbe-8a9b-c658dc49d3fb",
+      "migrations_dir": "migrations"
     }
   ],
   "r2_buckets": [
