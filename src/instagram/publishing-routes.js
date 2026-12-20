@@ -14,6 +14,17 @@ import { graphApiRequest } from "../meta/client.js";
 const POLLING_INTERVAL_MS = 1_000;
 const POLLING_TIMEOUT_MS = 60_000;
 
+/**
+ * Actual Instagram publishing is allowed only in an explicitly enabled
+ * production environment. Missing or unexpected values fail closed.
+ */
+function isInstagramPublishingEnabled(env) {
+  return (
+    env.APP_ENV === "production" &&
+    env.INSTAGRAM_PUBLISH_ENABLED === "true"
+  );
+}
+
 function unauthorizedResponse() {
   return jsonResponse(
     {
@@ -226,7 +237,7 @@ export async function handlePublishingRoutes({
   if (
     object.customMetadata?.ownerUserId !== session.userId ||
     object.customMetadata?.instagramUserId !==
-      session.instagramUserId
+    session.instagramUserId
   ) {
     return jsonResponse(
       {
@@ -321,7 +332,21 @@ export async function handlePublishingRoutes({
     );
   }
 
-  // 8. 실제 Instagram 게시
+  // 8. Dev and local environments may create and process a Meta media
+  // container, but must never publish it to the Instagram feed.
+  if (!isInstagramPublishingEnabled(env)) {
+    return jsonResponse({
+      success: true,
+      published: false,
+      dryRun: true,
+      message:
+        "Media container is ready. Instagram publishing is disabled in this environment.",
+      creationId,
+      mediaId: `dry-run-${creationId}`,
+    });
+  }
+
+  // 9. 실제 Instagram 게시
   try {
     const publishResult = await publishInstagramMedia(
       session.instagramUserId,
@@ -340,6 +365,8 @@ export async function handlePublishingRoutes({
 
     return jsonResponse({
       success: true,
+      published: true,
+      dryRun: false,
       message: "Instagram post published.",
       mediaId: publishResult.id,
     });

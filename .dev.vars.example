@@ -16,3 +16,7 @@ OPENAI_API_KEY="REPLACE_WITH_OPENAI_API_KEY_IF_NEEDED"
 
 # Optional legacy global-token routes. Do not copy the production token here.
 # META_ACCESS_TOKEN=""
+
+# Local Worker must never publish to a real Instagram account.
+APP_ENV="development"
+INSTAGRAM_PUBLISH_ENABLED="false"

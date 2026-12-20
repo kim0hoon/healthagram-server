@@ -95,3 +95,35 @@ Therefore, a login started by the local Worker will not complete against the loc
 - These commands use `--local` explicitly and must not touch the production D1 database.
 - Never use `wrangler d1 migrations apply DB --remote` for this local setup.
 - Never run `wrangler deploy` as part of this task.
+
+## 7. Prevent real Instagram publishing outside Production
+
+The Worker only calls Meta's `/{instagram-user-id}/media_publish` endpoint when
+both conditions are met:
+
+- `APP_ENV` is exactly `production`.
+- `INSTAGRAM_PUBLISH_ENABLED` is exactly `true`.
+
+For local development, add these values to `.dev.vars`:
+
+```dotenv
+APP_ENV="development"
+INSTAGRAM_PUBLISH_ENABLED="false"
+```
+
+The Dev Wrangler environment will also define `APP_ENV=development` and
+`INSTAGRAM_PUBLISH_ENABLED=false`. The environment check is an additional guard,
+so setting the publish flag to `true` accidentally in Dev still does not publish.
+
+In the top-level Production Worker, `APP_ENV` is set to `production` in
+`wrangler.jsonc`. The `INSTAGRAM_PUBLISH_ENABLED` value is intentionally managed
+as a Cloudflare Secret, not committed to source control. Before deploying the
+new Worker code to Production, explicitly set that Production secret to `true`.
+If it is missing or has any other value, the Worker will not call
+`media_publish`.
+
+When publishing is disabled, `/api/publish` can still create a Meta media
+container and wait for it to become `FINISHED`. It then returns
+`published: false` and `dryRun: true` without publishing to the Instagram feed.
+This still contacts the real Meta Graph API if valid credentials are configured;
+it only prevents the final public Instagram post.

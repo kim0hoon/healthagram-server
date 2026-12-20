@@ -1,11 +1,10 @@
-
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID, webcrypto } from "node:crypto";
 
 import { handlePublishingRoutes } from "../src/instagram/publishing-routes.js";
 import { encryptAccessToken } from "../src/lib/token-crypto.js";
-import { JOB_PREFIX } from "../src/config.js";
+import { MAX_CAPTION_LENGTH } from "../src/config.js";
 
 if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
@@ -17,55 +16,8 @@ const INSTAGRAM_USER_ID = "123456789";
 const CREATION_ID = "test-creation-id";
 const MEDIA_ID = "test-published-media-id";
 const ACCESS_TOKEN = "local-mock-access-token";
-
-function createMockKV() {
-  const storage = new Map();
-
-  return {
-    storage,
-
-    async get(key) {
-      return storage.get(key) ?? null;
-    },
-
-    async put(key, value) {
-      storage.set(key, value);
-    },
-  };
-}
-
-async function createTestEnvironment() {
-  const encryptionKey = randomBytes(32).toString("base64");
-
-  const env = {
-    META_TOKEN_ENCRYPTION_KEY: encryptionKey,
-    OAUTH_STATE: createMockKV(),
-  };
-
-  const encrypted = await encryptAccessToken(
-    ACCESS_TOKEN,
-    env
-  );
-
-  env.DB = {
-    prepare() {
-      return {
-        bind() {
-          return {
-            async first() {
-              return {
-                access_token_encrypted: encrypted.encrypted,
-                access_token_iv: encrypted.iv,
-              };
-            },
-          };
-        },
-      };
-    },
-  };
-
-  return env;
-}
+const OBJECT_KEY = "uploads/local-test.jpg";
+const CAPTION = "Healthagram integration test";
 
 function createSession(overrides = {}) {
   return {
@@ -77,500 +29,537 @@ function createSession(overrides = {}) {
   };
 }
 
-async function createPublishJob(
-  env,
-  status = "FINISHED",
-  overrides = {}
-) {
-  const jobId = randomUUID();
-
-  const job = {
-    jobId,
-    userId: USER_ID,
-    instagramUserId: INSTAGRAM_USER_ID,
-    objectKey: "uploads/local-test.jpg",
-    creationId: CREATION_ID,
-    status,
-    metaStatus: null,
-    createdAt: new Date().toISOString(),
-    mediaId: null,
-    ...overrides,
+async function createTestEnvironment({
+  image = {
+    size: 1024,
+    httpMetadata: { contentType: "image/jpeg" },
+    customMetadata: {
+      ownerUserId: USER_ID,
+      instagramUserId: INSTAGRAM_USER_ID,
+    },
+  },
+  tokenExists = true,
+  missingBinding = null,
+  appEnv = "production",
+  instagramPublishEnabled = "true",
+} = {}) {
+  const encryptionKey = randomBytes(32).toString("base64");
+  const env = {
+    APP_ENV: appEnv,
+    INSTAGRAM_PUBLISH_ENABLED: instagramPublishEnabled,
+    META_TOKEN_ENCRYPTION_KEY: encryptionKey,
+    R2_PUBLIC_BASE_URL: "https://images.example.test",
+    HEALTHAGRAM_MEDIA: {
+      async head(key) {
+        assert.equal(key, OBJECT_KEY);
+        return image;
+      },
+    },
+    DB: {
+      prepare() {
+        return {
+          bind(instagramUserId) {
+            assert.equal(instagramUserId, INSTAGRAM_USER_ID);
+            return {
+              async first() {
+                if (!tokenExists) return null;
+                const encrypted = await encryptAccessToken(
+                  ACCESS_TOKEN,
+                  env
+                );
+                return {
+                  access_token_encrypted: encrypted.encrypted,
+                  access_token_iv: encrypted.iv,
+                };
+              },
+            };
+          },
+        };
+      },
+    },
   };
 
-  await env.OAUTH_STATE.put(
-    `${JOB_PREFIX}${jobId}`,
-    JSON.stringify(job)
-  );
+  if (missingBinding) {
+    delete env[missingBinding];
+  }
 
-  return job;
+  return env;
 }
 
-async function executeCommit(
-  env,
-  jobId,
-  session = createSession()
-) {
-  const request = new Request(
-    `http://localhost/api/publish/${jobId}/commit`,
-    {
-      method: "POST",
-    }
-  );
+function createPublishRequest({
+  objectKey = OBJECT_KEY,
+  caption = CAPTION,
+  invalidJson = false,
+} = {}) {
+  return new Request("http://localhost/api/publish", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: invalidJson
+      ? "{invalid-json"
+      : JSON.stringify({ objectKey, caption }),
+  });
+}
 
+async function executePublish(
+  env,
+  {
+    request = createPublishRequest(),
+    session = createSession(),
+  } = {}
+) {
   return handlePublishingRoutes({
     request,
     env,
-    pathname: `/api/publish/${jobId}/commit`,
+    pathname: "/api/publish",
     method: "POST",
     session,
   });
 }
 
-async function executeGet(
-  env,
-  jobId,
-  session = createSession()
-) {
-  const request = new Request(
-    `http://localhost/api/publish/${jobId}`,
-    {
-      method: "GET",
-    }
-  );
-
-  return handlePublishingRoutes({
-    request,
-    env,
-    pathname: `/api/publish/${jobId}`,
-    method: "GET",
-    session,
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
   });
 }
 
 function createMetaMock({
-  metaStatus = "FINISHED",
+  statuses = ["FINISHED"],
   publishSuccess = true,
+  createSuccess = true,
 } = {}) {
   const calls = [];
+  let statusIndex = 0;
 
   const mockFetch = async (input, options = {}) => {
     const url = new URL(String(input));
     const method = options.method ?? "GET";
 
-    calls.push({
-      url: url.toString(),
-      method,
-    });
+    calls.push({ url: url.toString(), method, body: options.body });
 
-    // Meta media container status response.
+    if (
+      method === "POST" &&
+      url.pathname.endsWith(`/${INSTAGRAM_USER_ID}/media`)
+    ) {
+      if (!createSuccess) {
+        return jsonResponse(
+          { error: { message: "Mock container creation failure." } },
+          400
+        );
+      }
+      return jsonResponse({ id: CREATION_ID });
+    }
+
     if (
       method === "GET" &&
       url.pathname.endsWith(`/${CREATION_ID}`)
     ) {
-      return new Response(
-        JSON.stringify({
-          status_code: metaStatus,
-          status: metaStatus,
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
+      const status = statuses[
+        Math.min(statusIndex++, statuses.length - 1)
+      ];
+      return jsonResponse({
+        status_code: status,
+        status,
+      });
     }
 
-    // Meta media_publish response.
     if (
       method === "POST" &&
       url.pathname.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
     ) {
       if (!publishSuccess) {
-        return new Response(
-          JSON.stringify({
+        return jsonResponse(
+          {
             error: {
               message: "Mock Meta publishing failure.",
               code: 100,
             },
-          }),
-          {
-            status: 500,
-            headers: {
-              "Content-Type": "application/json",
-            },
-          }
+          },
+          500
         );
       }
-
-      return new Response(
-        JSON.stringify({
-          id: MEDIA_ID,
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
+      return jsonResponse({ id: MEDIA_ID });
     }
 
-    throw new Error(
-      `Unexpected Meta API request: ${method} ${url}`
-    );
+    throw new Error(`Unexpected Meta request: ${method} ${url}`);
   };
 
-  return {
-    calls,
-    mockFetch,
-  };
+  return { calls, mockFetch };
 }
 
-// --------------------------------------------------
-// Commit tests
-// --------------------------------------------------
-
-test("FINISHED -> PUBLISHING -> PUBLISHED", async () => {
-  const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
-
+async function withMockFetch(mockFetch, action) {
   const originalFetch = globalThis.fetch;
+  globalThis.fetch = mockFetch;
+  try {
+    return await action();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test("publishes successfully after container is FINISHED", async () => {
+  const env = await createTestEnvironment();
   const meta = createMetaMock();
 
-  globalThis.fetch = meta.mockFetch;
-
-  try {
-    const response = await executeCommit(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.equal(body.success, true);
-    assert.equal(body.status, undefined);
-    assert.equal(body.mediaId, MEDIA_ID);
-
-    const savedValue = await env.OAUTH_STATE.get(
-      `${JOB_PREFIX}${job.jobId}`
-    );
-
-    const savedJob = JSON.parse(savedValue);
-
-    assert.equal(savedJob.status, "PUBLISHED");
-    assert.equal(savedJob.mediaId, MEDIA_ID);
-    assert.ok(savedJob.publishedAt);
-
-    // One status request + one publish request.
-    assert.equal(meta.calls.length, 2);
-    assert.equal(meta.calls[0].method, "GET");
-    assert.equal(meta.calls[1].method, "POST");
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("PROCESSING container cannot be committed", async () => {
-  const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
-
-  const originalFetch = globalThis.fetch;
-  const meta = createMetaMock({
-    metaStatus: "IN_PROGRESS",
-  });
-
-  globalThis.fetch = meta.mockFetch;
-
-  try {
-    const response = await executeCommit(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 409);
-    assert.equal(body.success, false);
-    assert.equal(body.status, "PROCESSING");
-
-    const savedJob = JSON.parse(
-      await env.OAUTH_STATE.get(`${JOB_PREFIX}${job.jobId}`)
-    );
-
-    assert.equal(savedJob.status, "PROCESSING");
-
-    // Status check only. No media_publish request.
-    assert.equal(meta.calls.length, 1);
-    assert.equal(meta.calls[0].method, "GET");
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("ERROR container becomes FAILED", async () => {
-  const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
-
-  const originalFetch = globalThis.fetch;
-  const meta = createMetaMock({
-    metaStatus: "ERROR",
-  });
-
-  globalThis.fetch = meta.mockFetch;
-
-  try {
-    const response = await executeCommit(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 409);
-    assert.equal(body.status, "FAILED");
-
-    const savedJob = JSON.parse(
-      await env.OAUTH_STATE.get(`${JOB_PREFIX}${job.jobId}`)
-    );
-
-    assert.equal(savedJob.status, "FAILED");
-    assert.equal(savedJob.metaStatus, "ERROR");
-
-    assert.equal(meta.calls.length, 1);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("Uncertain publish result keeps PUBLISHING", async () => {
-  const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
-
-  const originalFetch = globalThis.fetch;
-  const meta = createMetaMock({
-    metaStatus: "FINISHED",
-    publishSuccess: false,
-  });
-
-  globalThis.fetch = meta.mockFetch;
-
-  try {
-    const response = await executeCommit(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 502);
-    assert.equal(body.success, false);
-    assert.equal(body.status, "PUBLISHING");
-
-    const savedJob = JSON.parse(
-      await env.OAUTH_STATE.get(`${JOB_PREFIX}${job.jobId}`)
-    );
-
-    assert.equal(savedJob.status, "PUBLISHING");
-
-    assert.equal(meta.calls.length, 2);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-// --------------------------------------------------
-// GET status tests
-// --------------------------------------------------
-
-test("GET PUBLISHING job does not call Meta API", async () => {
-  const env = await createTestEnvironment();
-
-  const job = await createPublishJob(
-    env,
-    "PUBLISHING"
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
   );
+  const body = await response.json();
 
-  const originalFetch = globalThis.fetch;
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.published, true);
+  assert.equal(body.dryRun, false);
+  assert.equal(body.mediaId, MEDIA_ID);
+  assert.equal(meta.calls.length, 3);
+  assert.equal(meta.calls[0].method, "POST");
+  assert.equal(meta.calls[1].method, "GET");
+  assert.equal(meta.calls[2].method, "POST");
+
+  const containerBody = new URLSearchParams(meta.calls[0].body);
+  assert.equal(
+    containerBody.get("image_url"),
+    `https://images.example.test/${OBJECT_KEY}`
+  );
+  assert.equal(containerBody.get("caption"), CAPTION);
+
+  const publishBody = new URLSearchParams(meta.calls[2].body);
+  assert.equal(publishBody.get("creation_id"), CREATION_ID);
+});
+
+test("waits while container is IN_PROGRESS and publishes after FINISHED", async () => {
+  const env = await createTestEnvironment();
+  const meta = createMetaMock({
+    statuses: ["IN_PROGRESS", "FINISHED"],
+  });
+
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(meta.calls.filter((call) => call.method === "GET").length, 2);
+  assert.equal(meta.calls.filter((call) =>
+    call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+  ).length, 1);
+});
+
+test("does not publish in development even when the publish flag is accidentally enabled", async () => {
+  const env = await createTestEnvironment({
+    appEnv: "development",
+    instagramPublishEnabled: "true",
+  });
   const meta = createMetaMock();
 
-  globalThis.fetch = meta.mockFetch;
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
 
-  try {
-    const response = await executeGet(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.equal(body.success, true);
-    assert.equal(body.jobId, job.jobId);
-    assert.equal(body.status, "PUBLISHING");
-
-    // PUBLISHING is returned without another Meta API request.
-    assert.equal(meta.calls.length, 0);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.published, false);
+  assert.equal(body.dryRun, true);
+  assert.equal(body.creationId, CREATION_ID);
+  assert.equal(body.mediaId, `dry-run-${CREATION_ID}`);
+  assert.equal(
+    meta.calls.some((call) =>
+      call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+    ),
+    false
+  );
+  assert.equal(meta.calls.length, 2);
 });
 
-test("GET PUBLISHED job returns existing mediaId without calling Meta API", async () => {
-  const env = await createTestEnvironment();
-
-  const job = await createPublishJob(
-    env,
-    "PUBLISHED",
-    {
-      mediaId: MEDIA_ID,
-    }
-  );
-
-  const originalFetch = globalThis.fetch;
+test("does not publish in production when the publish flag is false", async () => {
+  const env = await createTestEnvironment({
+    appEnv: "production",
+    instagramPublishEnabled: "false",
+  });
   const meta = createMetaMock();
 
-  globalThis.fetch = meta.mockFetch;
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
 
-  try {
-    const response = await executeGet(env, job.jobId);
-    const body = await response.json();
-
-    assert.equal(response.status, 200);
-    assert.equal(body.success, true);
-    assert.equal(body.jobId, job.jobId);
-    assert.equal(body.status, "PUBLISHED");
-    assert.equal(body.mediaId, MEDIA_ID);
-
-    // PUBLISHED is terminal. No Meta API request is needed.
-    assert.equal(meta.calls.length, 0);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.published, false);
+  assert.equal(body.dryRun, true);
+  assert.equal(
+    meta.calls.some((call) =>
+      call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+    ),
+    false
+  );
+  assert.equal(meta.calls.length, 2);
 });
 
-// --------------------------------------------------
-// Job ownership and existence tests
-// --------------------------------------------------
+test("does not publish in production when the publish flag is missing", async () => {
+  const env = await createTestEnvironment({
+    appEnv: "production",
+    instagramPublishEnabled: null,
+  });
+  const meta = createMetaMock();
 
-test("GET another user's job returns 404", async () => {
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 200);
+  assert.equal(body.success, true);
+  assert.equal(body.published, false);
+  assert.equal(body.dryRun, true);
+  assert.equal(
+    meta.calls.some((call) =>
+      call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+    ),
+    false
+  );
+  assert.equal(meta.calls.length, 2);
+});
+
+test("rejects request without an authenticated session", async () => {
   const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
 
-  const otherSession = createSession({
-    userId: OTHER_USER_ID,
-    instagramUserId: "987654321",
+  const response = await executePublish(env, {
+    session: null,
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 401);
+  assert.equal(body.success, false);
+});
+
+test("rejects when a required publishing binding is missing", async () => {
+  const env = await createTestEnvironment({
+    missingBinding: "META_TOKEN_ENCRYPTION_KEY",
   });
 
-  const response = await executeGet(
-    env,
-    job.jobId,
-    otherSession
-  );
+  const response = await executePublish(env);
+  const body = await response.json();
 
+  assert.equal(response.status, 500);
+  assert.equal(body.success, false);
+  assert.match(body.message, /bindings are missing/i);
+});
+
+test("rejects invalid JSON", async () => {
+  const env = await createTestEnvironment();
+
+  const response = await executePublish(env, {
+    request: createPublishRequest({ invalidJson: true }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.equal(body.success, false);
+});
+
+test("rejects invalid objectKey", async () => {
+  const env = await createTestEnvironment();
+
+  const response = await executePublish(env, {
+    request: createPublishRequest({
+      objectKey: "../private.jpg",
+    }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.equal(body.success, false);
+});
+
+test("rejects blank caption", async () => {
+  const env = await createTestEnvironment();
+
+  const response = await executePublish(env, {
+    request: createPublishRequest({ caption: "   " }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.equal(body.success, false);
+});
+
+test("rejects caption longer than the configured maximum", async () => {
+  const env = await createTestEnvironment();
+
+  const response = await executePublish(env, {
+    request: createPublishRequest({
+      caption: "x".repeat(MAX_CAPTION_LENGTH + 1),
+    }),
+  });
+  const body = await response.json();
+
+  assert.equal(response.status, 400);
+  assert.equal(body.success, false);
+});
+
+test("returns 404 when the uploaded image does not exist", async () => {
+  const env = await createTestEnvironment({ image: null });
+
+  const response = await executePublish(env);
   const body = await response.json();
 
   assert.equal(response.status, 404);
   assert.equal(body.success, false);
 });
 
-test("Commit nonexistent job returns 404", async () => {
-  const env = await createTestEnvironment();
-  const missingJobId = randomUUID();
+test("does not expose another user's uploaded image", async () => {
+  const env = await createTestEnvironment({
+    image: {
+      size: 1024,
+      httpMetadata: { contentType: "image/jpeg" },
+      customMetadata: {
+        ownerUserId: OTHER_USER_ID,
+        instagramUserId: INSTAGRAM_USER_ID,
+      },
+    },
+  });
 
-  const response = await executeCommit(
-    env,
-    missingJobId
-  );
-
+  const response = await executePublish(env);
   const body = await response.json();
 
   assert.equal(response.status, 404);
   assert.equal(body.success, false);
 });
 
-test("Concurrent commits can both pass FINISHED preflight", async () => {
-  const env = await createTestEnvironment();
-  const job = await createPublishJob(env);
-
-  const originalFetch = globalThis.fetch;
-
-  let statusRequestCount = 0;
-  let publishRequestCount = 0;
-
-  let releaseStatusRequests;
-
-  const statusBarrier = new Promise((resolve) => {
-    releaseStatusRequests = resolve;
+test("rejects uploaded image with unsupported content type", async () => {
+  const env = await createTestEnvironment({
+    image: {
+      size: 1024,
+      httpMetadata: { contentType: "image/png" },
+      customMetadata: {
+        ownerUserId: USER_ID,
+        instagramUserId: INSTAGRAM_USER_ID,
+      },
+    },
   });
+
+  const response = await executePublish(env);
+  const body = await response.json();
+
+  assert.equal(response.status, 415);
+  assert.equal(body.success, false);
+});
+
+test("rejects uploaded image larger than the configured maximum", async () => {
+  const env = await createTestEnvironment({
+    image: {
+      size: 8 * 1024 * 1024 + 1,
+      httpMetadata: { contentType: "image/jpeg" },
+      customMetadata: {
+        ownerUserId: USER_ID,
+        instagramUserId: INSTAGRAM_USER_ID,
+      },
+    },
+  });
+
+  const response = await executePublish(env);
+  const body = await response.json();
+
+  assert.equal(response.status, 415);
+  assert.equal(body.success, false);
+});
+
+test("returns conflict when the Instagram account has no saved token", async () => {
+  const env = await createTestEnvironment({ tokenExists: false });
+
+  const response = await executePublish(env);
+  const body = await response.json();
+
+  assert.equal(response.status, 409);
+  assert.equal(body.success, false);
+});
+
+test("returns 502 when Meta reports ERROR for the media container", async () => {
+  const env = await createTestEnvironment();
+  const meta = createMetaMock({ statuses: ["ERROR"] });
+
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 502);
+  assert.equal(body.success, false);
+  assert.equal(meta.calls.length, 2);
+  assert.equal(
+    meta.calls.some((call) =>
+      call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+    ),
+    false
+  );
+});
+
+test("returns 502 when Meta reports EXPIRED for the media container", async () => {
+  const env = await createTestEnvironment();
+  const meta = createMetaMock({ statuses: ["EXPIRED"] });
+
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 502);
+  assert.equal(body.success, false);
+  assert.equal(meta.calls.length, 2);
+});
+
+test("returns 502 when media_publish fails and does not retry automatically", async () => {
+  const env = await createTestEnvironment();
+  const meta = createMetaMock({ publishSuccess: false });
+
+  const response = await withMockFetch(meta.mockFetch, () =>
+    executePublish(env)
+  );
+  const body = await response.json();
+
+  assert.equal(response.status, 502);
+  assert.equal(body.success, false);
+  assert.match(body.message, /uncertain/i);
+  assert.equal(
+    meta.calls.filter((call) =>
+      call.url.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
+    ).length,
+    1
+  );
+});
+
+test("returns 502 when media_publish response does not contain a media ID", async () => {
+  const env = await createTestEnvironment();
+  const originalFetch = globalThis.fetch;
 
   globalThis.fetch = async (input, options = {}) => {
     const url = new URL(String(input));
     const method = options.method ?? "GET";
 
-    // Both requests must finish their Meta status check
-    // before either request can continue to media_publish.
-    if (
-      method === "GET" &&
-      url.pathname.endsWith(`/${CREATION_ID}`)
-    ) {
-      statusRequestCount += 1;
-
-      if (statusRequestCount === 2) {
-        releaseStatusRequests();
-      }
-
-      await statusBarrier;
-
-      return new Response(
-        JSON.stringify({
-          status_code: "FINISHED",
-          status: "FINISHED",
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
+    if (method === "POST" && url.pathname.endsWith(`/${INSTAGRAM_USER_ID}/media`)) {
+      return jsonResponse({ id: CREATION_ID });
     }
-
-    if (
-      method === "POST" &&
-      url.pathname.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)
-    ) {
-      publishRequestCount += 1;
-
-      return new Response(
-        JSON.stringify({
-          id: `${MEDIA_ID}-${publishRequestCount}`,
-        }),
-        {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-          },
-        }
-      );
+    if (method === "GET" && url.pathname.endsWith(`/${CREATION_ID}`)) {
+      return jsonResponse({ status_code: "FINISHED" });
     }
-
-    throw new Error(
-      `Unexpected Meta API request: ${method} ${url}`
-    );
+    if (method === "POST" && url.pathname.endsWith(`/${INSTAGRAM_USER_ID}/media_publish`)) {
+      return jsonResponse({});
+    }
+    throw new Error(`Unexpected Meta request: ${method} ${url}`);
   };
 
   try {
-    const [responseA, responseB] = await Promise.all([
-      executeCommit(env, job.jobId),
-      executeCommit(env, job.jobId),
-    ]);
+    const response = await executePublish(env);
+    const body = await response.json();
 
-    const [bodyA, bodyB] = await Promise.all([
-      responseA.json(),
-      responseB.json(),
-    ]);
-
-    assert.equal(statusRequestCount, 2);
-
-    // Both requests passed the FINISHED preflight.
-    assert.equal(responseA.status, 200);
-    assert.equal(responseB.status, 200);
-
-    assert.equal(bodyA.success, true);
-    assert.equal(bodyB.success, true);
-
-    // This demonstrates the current KV race condition.
-    assert.equal(publishRequestCount, 2);
-
-    const savedJob = JSON.parse(
-      await env.OAUTH_STATE.get(`${JOB_PREFIX}${job.jobId}`)
-    );
-
-    assert.equal(savedJob.status, "PUBLISHED");
-    assert.ok(savedJob.mediaId);
-    assert.ok(savedJob.publishedAt);
+    assert.equal(response.status, 502);
+    assert.equal(body.success, false);
+    assert.match(body.message, /uncertain/i);
   } finally {
     globalThis.fetch = originalFetch;
   }

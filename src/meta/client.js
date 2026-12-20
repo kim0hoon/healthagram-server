@@ -1,9 +1,10 @@
+
 import {
   GRAPH_API_VERSION,
   META_CLIENT_ID,
-  META_REDIRECT_URI,
 } from "../config.js";
 import { jsonResponse } from "../lib/http.js";
+
 // Meta Graph API client and OAuth token operations.
 export async function graphApiRequest(path, options = {}, token) {
   const response = await fetch(
@@ -39,11 +40,15 @@ export async function exchangeMetaAuthorizationCode(code, env) {
     throw new Error("META_APP_SECRET is missing.");
   }
 
+  if (!env.META_REDIRECT_URI) {
+    throw new Error("META_REDIRECT_URI is missing.");
+  }
+
   const params = new URLSearchParams();
 
   params.set("client_id", META_CLIENT_ID);
   params.set("client_secret", env.META_APP_SECRET);
-  params.set("redirect_uri", META_REDIRECT_URI);
+  params.set("redirect_uri", env.META_REDIRECT_URI);
   params.set("code", code);
 
   const endpoint = new URL(

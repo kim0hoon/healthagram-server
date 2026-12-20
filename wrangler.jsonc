@@ -41,7 +41,46 @@
     }
   ],
   "vars": {
+    "APP_ENV": "production",
     "OPENAI_MODEL": "gpt-6.2-sol",
-    "R2_PUBLIC_BASE_URL": "https://pub-3bd233533b154530a32e5ad69df81fa4.r2.dev"
+    "R2_PUBLIC_BASE_URL": "https://pub-3bd233533b154530a32e5ad69df81fa4.r2.dev",
+    "META_REDIRECT_URI": "https://healthagram-auth.gns9460.workers.dev/auth/meta/callback",
+    "INSTAGRAM_PUBLISH_ENABLED": "true"
+  },
+  "env": {
+    "dev": {
+      "name": "healthagram-auth-dev",
+      "workers_dev": true,
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "healthagram-db-dev",
+          "database_id": "1bd05268-b5e8-4a3d-9774-f4b64b73904a",
+          "migrations_dir": "migrations",
+          "remote": true
+        }
+      ],
+      "r2_buckets": [
+        {
+          "binding": "HEALTHAGRAM_MEDIA",
+          "bucket_name": "healthagram-media-dev",
+          "remote": true
+        }
+      ],
+      "kv_namespaces": [
+        {
+          "binding": "OAUTH_STATE",
+          "id": "b7aa2bdb5ef84d1fb36aa280a7afd5c0",
+          "remote": true
+        }
+      ],
+      "vars": {
+        "APP_ENV": "development",
+        "OPENAI_MODEL": "gpt-6.2-sol",
+        "R2_PUBLIC_BASE_URL": "https://pub-2dbb269b06494beeab14112d34508c45.r2.dev",
+        "META_REDIRECT_URI": "https://healthagram-auth.gns9460.workers.dev/auth/meta/callback",
+        "INSTAGRAM_PUBLISH_ENABLED": "false"
+      }
+    }
   }
 }

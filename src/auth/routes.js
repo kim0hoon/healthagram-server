@@ -1,7 +1,7 @@
+
 import {
   META_CLIENT_ID,
   META_CONFIG_ID,
-  META_REDIRECT_URI,
 } from "../config.js";
 import { jsonResponse, safeCompare } from "../lib/http.js";
 import { bytesToHex, hashSessionToken } from "../lib/token-crypto.js";
@@ -33,6 +33,18 @@ export async function handleAuthRoutes({
 }) {
   // Meta 로그인 시작
   if (pathname === "/auth/meta/start" && method === "GET") {
+
+    if (!env.META_REDIRECT_URI) {
+      throw new Error("META_REDIRECT_URI is missing.");
+    }
+
+    if (
+      env.APP_ENV !== "development" &&
+      env.APP_ENV !== "production"
+    ) {
+      throw new Error("Invalid APP_ENV.");
+    }
+
     const codeChallenge = url.searchParams.get("code_challenge");
 
     if (!isValidCodeChallenge(codeChallenge)) {
@@ -49,10 +61,12 @@ export async function handleAuthRoutes({
       throw new Error("OAUTH_STATE binding is missing.");
     }
 
-    const state = crypto.randomUUID();
+    const statePrefix =
+      env.APP_ENV === "development" ? "dev" : "prod";
+
+    const state = `${statePrefix}:${crypto.randomUUID()}`;
     const now = Math.floor(Date.now() / 1000);
 
-    // OAuth 요청 상태와 PKCE challenge 저장
     const oauthState = {
       codeChallenge,
       createdAt: now,
@@ -79,7 +93,7 @@ export async function handleAuthRoutes({
     );
     loginUrl.searchParams.set(
       "redirect_uri",
-      META_REDIRECT_URI
+      env.META_REDIRECT_URI
     );
     loginUrl.searchParams.set("response_type", "code");
     loginUrl.searchParams.set("state", state);
@@ -94,6 +108,27 @@ export async function handleAuthRoutes({
     method === "GET"
   ) {
     const state = url.searchParams.get("state");
+    const expectedStatePrefix =
+      env.APP_ENV === "development"
+        ? "dev:"
+        : env.APP_ENV === "production"
+          ? "prod:"
+          : null;
+
+    if (
+      !expectedStatePrefix ||
+      typeof state !== "string" ||
+      !state.startsWith(expectedStatePrefix)
+    ) {
+      return jsonResponse(
+        {
+          success: false,
+          message: "Invalid OAuth state environment.",
+        },
+        400
+      );
+    }
+
     const code = url.searchParams.get("code");
     const oauthError = url.searchParams.get("error");
     const errorDescription =

@@ -2,8 +2,6 @@
 // Secret values are intentionally loaded from the Worker environment.
 export const META_CLIENT_ID = "2145674622749995";
 export const META_CONFIG_ID = "2021340082584449";
-export const META_REDIRECT_URI =
-  "https://healthagram-auth.gns9460.workers.dev/auth/meta/callback";
 
 export const GRAPH_API_VERSION = "v26.0";
 export const IG_USER_ID = "17841449988686702";
